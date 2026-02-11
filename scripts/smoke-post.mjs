@@ -126,6 +126,16 @@ async function runTests(endpoint) {
     `status=${res5.status}, data=${JSON.stringify(res5.data)}`
   );
 
+  // Test 7: Uppercase ID normalized to lowercase -> 200 duplicate (same as lowercase)
+  const uppercaseId = testId.toUpperCase();
+  const uppercaseEnvelope = createTestEnvelope(uppercaseId);
+  const res6 = await post(endpoint, uppercaseEnvelope);
+  test(
+    "POST uppercase ID -> normalized, returns duplicate",
+    res6.status === 200 && res6.data?.status === "duplicate",
+    `status=${res6.status}, data=${JSON.stringify(res6.data)}`
+  );
+
   // Test 7: OPTIONS preflight
   const preflightRes = await fetch(`${endpoint}/api/intake`, {
     method: "OPTIONS",

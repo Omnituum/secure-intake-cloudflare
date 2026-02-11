@@ -11,6 +11,7 @@ interface Env {
   DB: D1Database;
   ALLOWED_ORIGINS?: string;
   INTAKE_IP_SALT?: string;
+  INTAKE_HMAC_SECRET?: string; // Optional: enables HMAC verification
   MAX_BODY_BYTES?: string;
   ALLOWED_VERSIONS?: string;
 }
@@ -27,7 +28,9 @@ interface IntakeEnvelope {
 
 const DEFAULT_MAX_BODY_BYTES = 65536; // 64KB
 const DEFAULT_ALLOWED_VERSIONS = ["loggie.intake.v1"];
-const ID_HEX_REGEX = /^[a-f0-9]{64}$/i; // 64-char hex (BLAKE3)
+const ID_HEX_REGEX = /^[a-f0-9]{64}$/; // 64-char lowercase hex (BLAKE3)
+const MAX_UA_BYTES = 512;
+const MAX_REF_BYTES = 1024;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // CORS
@@ -45,12 +48,13 @@ function getAllowedOrigins(env: Env): Set<string> {
 function isOriginAllowed(origin: string | null, env: Env): boolean {
   if (!origin) return false;
   const allowed = getAllowedOrigins(env);
+  // Exact match only - no patterns, no includes
   return allowed.has(origin) || allowed.has("*");
 }
 
 function corsHeaders(origin: string | null, env: Env): HeadersInit {
   const headers: HeadersInit = {
-    "Vary": "Origin",
+    Vary: "Origin",
   };
   if (origin && isOriginAllowed(origin, env)) {
     headers["Access-Control-Allow-Origin"] = origin;
@@ -63,23 +67,57 @@ function handleOptions(request: Request, env: Env): Response {
   const headers: HeadersInit = {
     ...corsHeaders(origin, env),
     "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Headers": "Content-Type, X-Intake-HMAC",
     "Access-Control-Max-Age": "86400",
   };
   return new Response(null, { status: 204, headers });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// IP HASHING
+// CRYPTO HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
 
-async function hashIP(ip: string | null, salt: string | undefined): Promise<string | null> {
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function hashIP(
+  ip: string | null,
+  salt: string | undefined
+): Promise<string | null> {
   if (!ip || !salt) return null;
   const encoder = new TextEncoder();
   const data = encoder.encode(salt + ip);
   const hashBuffer = await crypto.subtle.digest("SHA-256", data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
+  return bytesToHex(new Uint8Array(hashBuffer));
+}
+
+async function verifyHMAC(
+  secret: string,
+  id: string,
+  encryptedJson: string,
+  providedHmac: string
+): Promise<boolean> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const message = encoder.encode(id + "." + encryptedJson);
+  const signature = await crypto.subtle.sign("HMAC", key, message);
+  const expectedHmac = bytesToHex(new Uint8Array(signature));
+  // Constant-time comparison
+  if (expectedHmac.length !== providedHmac.length) return false;
+  let result = 0;
+  for (let i = 0; i < expectedHmac.length; i++) {
+    result |= expectedHmac.charCodeAt(i) ^ providedHmac.charCodeAt(i);
+  }
+  return result === 0;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -119,12 +157,15 @@ function validateEnvelope(
   // Version check
   const allowedVersions = getAllowedVersions(env);
   if (!allowedVersions.has(obj.v)) {
-    return { ok: false, error: `Unsupported version '${obj.v}'` };
+    return { ok: false, error: "Unsupported version" };
   }
 
-  // ID format check (64-char hex)
-  if (!ID_HEX_REGEX.test(obj.id)) {
-    return { ok: false, error: "Invalid 'id' format (expected 64-char hex)" };
+  // Normalize ID to lowercase before validation
+  const normalizedId = obj.id.toLowerCase();
+
+  // ID format check (64-char lowercase hex)
+  if (!ID_HEX_REGEX.test(normalizedId)) {
+    return { ok: false, error: "Invalid 'id' format" };
   }
 
   // Encrypted payload - accept string or object
@@ -137,7 +178,7 @@ function validateEnvelope(
     ok: true,
     envelope: {
       v: obj.v,
-      id: obj.id,
+      id: normalizedId, // Store normalized lowercase
       encrypted,
     },
   };
@@ -195,20 +236,32 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     return errorResponse("Content-Type must be application/json", 415, origin, env);
   }
 
-  // Check body size
-  const maxBytes = parseInt(env.MAX_BODY_BYTES || "", 10) || DEFAULT_MAX_BODY_BYTES;
-  const contentLength = parseInt(request.headers.get("Content-Length") || "0", 10);
-  if (contentLength > maxBytes) {
-    return errorResponse(`Request body too large (max ${maxBytes} bytes)`, 413, origin, env);
+  const maxBytes =
+    parseInt(env.MAX_BODY_BYTES || "", 10) || DEFAULT_MAX_BODY_BYTES;
+
+  // True byte-length enforcement via arrayBuffer
+  // Do NOT trust Content-Length header alone
+  let rawBytes: ArrayBuffer;
+  try {
+    rawBytes = await request.arrayBuffer();
+  } catch {
+    return errorResponse("Failed to read request body", 400, origin, env);
+  }
+
+  if (rawBytes.byteLength > maxBytes) {
+    return errorResponse(
+      `Request body too large (max ${maxBytes} bytes)`,
+      413,
+      origin,
+      env
+    );
   }
 
   // Parse body
   let body: unknown;
   try {
-    const text = await request.text();
-    if (text.length > maxBytes) {
-      return errorResponse(`Request body too large (max ${maxBytes} bytes)`, 413, origin, env);
-    }
+    const decoder = new TextDecoder();
+    const text = decoder.decode(rawBytes);
     body = JSON.parse(text);
   } catch {
     return errorResponse("Invalid JSON", 400, origin, env);
@@ -228,18 +281,36 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       ? envelope.encrypted
       : JSON.stringify(envelope.encrypted);
 
-  // Check encrypted payload size
-  if (encryptedJson.length > maxBytes) {
+  // Check encrypted payload size (byte length)
+  const encryptedBytes = new TextEncoder().encode(encryptedJson);
+  if (encryptedBytes.byteLength > maxBytes) {
     return errorResponse("Encrypted payload too large", 413, origin, env);
+  }
+
+  // HMAC verification (if secret configured)
+  if (env.INTAKE_HMAC_SECRET) {
+    const providedHmac = request.headers.get("X-Intake-HMAC");
+    if (!providedHmac) {
+      return errorResponse("Missing X-Intake-HMAC header", 401, origin, env);
+    }
+    const valid = await verifyHMAC(
+      env.INTAKE_HMAC_SECRET,
+      envelope.id,
+      encryptedJson,
+      providedHmac.toLowerCase()
+    );
+    if (!valid) {
+      return errorResponse("Invalid HMAC", 401, origin, env);
+    }
   }
 
   // Hash client IP
   const clientIP = request.headers.get("CF-Connecting-IP");
   const ipHash = await hashIP(clientIP, env.INTAKE_IP_SALT);
 
-  // Optional metadata
-  const ua = request.headers.get("User-Agent")?.slice(0, 512) || null;
-  const ref = request.headers.get("Referer")?.slice(0, 512) || null;
+  // Optional metadata (clamped to prevent abuse)
+  const ua = request.headers.get("User-Agent")?.slice(0, MAX_UA_BYTES) || null;
+  const ref = request.headers.get("Referer")?.slice(0, MAX_REF_BYTES) || null;
 
   // Insert to D1
   try {
@@ -258,8 +329,11 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     );
   } catch (err: unknown) {
     // Check for unique constraint violation (duplicate ID)
-    const message = err instanceof Error ? err.message : String(err);
-    if (message.includes("UNIQUE constraint failed") || message.includes("SQLITE_CONSTRAINT")) {
+    const message = err instanceof Error ? err.message : "";
+    if (
+      message.includes("UNIQUE constraint failed") ||
+      message.includes("SQLITE_CONSTRAINT")
+    ) {
       return jsonResponse(
         { ok: true, id: envelope.id, status: "duplicate" },
         200,
@@ -268,8 +342,7 @@ export const onRequest: PagesFunction<Env> = async (context) => {
       );
     }
 
-    // Log error for debugging (no sensitive data)
-    console.error("D1 insert error:", message);
+    // Generic error - do not leak internals
     return errorResponse("Database error", 500, origin, env);
   }
 };

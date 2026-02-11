@@ -158,6 +158,31 @@ Submit an encrypted intake request.
 |----------|---------|-------------|
 | `MAX_BODY_BYTES` | `65536` (64KB) | Maximum request body size |
 | `ALLOWED_VERSIONS` | `loggie.intake.v1` | Comma-separated list of allowed wire protocol versions |
+| `INTAKE_HMAC_SECRET` | *(none)* | If set, requires `X-Intake-HMAC` header on all requests |
+
+## HMAC Authentication (Recommended)
+
+To prevent spam/abuse from arbitrary sources, enable HMAC verification:
+
+```bash
+# Generate and set secret
+openssl rand -hex 32 | wrangler pages secret put INTAKE_HMAC_SECRET --project-name secure-intake
+```
+
+Client must compute and send:
+```
+X-Intake-HMAC: HMAC_SHA256(secret, id + "." + encrypted_json)
+```
+
+This does NOT:
+- Decrypt anything
+- Require user accounts
+- Add complexity to the threat model
+
+It DOES:
+- Prevent random internet POSTs
+- Require shared secret between client and server
+- Block replay from different origins (if combined with CORS)
 
 ## D1 Schema
 

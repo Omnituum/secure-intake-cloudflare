@@ -81,11 +81,32 @@ The server validates all inputs before storage:
 | Field | Validation |
 |-------|------------|
 | `v` | Must be in `ALLOWED_VERSIONS` list |
-| `id` | Must be 64-character hex string |
+| `id` | Must be 64-character hex string (normalized to lowercase) |
 | `encrypted` | Must be string or object, within size limit |
-| Body size | Must be under `MAX_BODY_BYTES` |
+| Body size | True byte-length enforcement via `arrayBuffer()` (not `Content-Length`) |
+| User-Agent | Clamped to 512 bytes |
+| Referer | Clamped to 1024 bytes |
+
+**ID Normalization:** IDs are normalized to lowercase before storage and comparison. This prevents `ABC...` vs `abc...` bypass of `UNIQUE(id)` constraint.
 
 Invalid requests are rejected with 400 status before any database write.
+
+## HMAC Authentication
+
+When `INTAKE_HMAC_SECRET` is configured, the server requires:
+
+```
+X-Intake-HMAC: HMAC_SHA256(secret, id + "." + encrypted_json)
+```
+
+This provides:
+- **Spam prevention** - Random POSTs rejected
+- **Origin binding** - Only clients with the shared secret can submit
+- **No decryption** - Server still cannot read content
+
+HMAC verification uses constant-time comparison to prevent timing attacks.
+
+**Important:** HMAC does NOT replace encryption. It's an additional layer to prevent abuse.
 
 ## IP Privacy
 
