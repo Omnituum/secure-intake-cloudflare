@@ -89,7 +89,8 @@ async function hashIP(
 ): Promise<string | null> {
   if (!ip || !salt) return null;
   const encoder = new TextEncoder();
-  const data = encoder.encode(salt + ip);
+  // Delimiter prevents ambiguity (salt="abc", ip="def" vs salt="ab", ip="cdef")
+  const data = encoder.encode(salt + ":" + ip);
   const hashBuffer = await crypto.subtle.digest("SHA-256", data);
   return bytesToHex(new Uint8Array(hashBuffer));
 }
@@ -275,6 +276,20 @@ export const onRequest: PagesFunction<Env> = async (context) => {
 
   const { envelope } = validation;
 
+  // Serialize encrypted payload (for storage/size check)
+  // When HMAC is enabled, we require string (validated below)
+  const encryptedJson =
+    typeof envelope.encrypted === "string"
+      ? envelope.encrypted
+      : JSON.stringify(envelope.encrypted);
+
+  // Check encrypted payload size BEFORE HMAC verification
+  // Avoids spending HMAC CPU on oversized garbage
+  const encryptedBytes = new TextEncoder().encode(encryptedJson);
+  if (encryptedBytes.byteLength > maxBytes) {
+    return errorResponse("Encrypted payload too large", 413, origin, env);
+  }
+
   // HMAC verification (if secret configured)
   // IMPORTANT: When HMAC is enabled, encrypted MUST be a string to ensure
   // deterministic canonicalization. Re-serializing objects is non-deterministic.
@@ -300,19 +315,6 @@ export const onRequest: PagesFunction<Env> = async (context) => {
     if (!valid) {
       return errorResponse("Invalid HMAC", 401, origin, env);
     }
-  }
-
-  // Serialize encrypted payload (for storage)
-  // When HMAC is enabled, this is already a string (validated above)
-  const encryptedJson =
-    typeof envelope.encrypted === "string"
-      ? envelope.encrypted
-      : JSON.stringify(envelope.encrypted);
-
-  // Check encrypted payload size (byte length)
-  const encryptedBytes = new TextEncoder().encode(encryptedJson);
-  if (encryptedBytes.byteLength > maxBytes) {
-    return errorResponse("Encrypted payload too large", 413, origin, env);
   }
 
   // Hash client IP

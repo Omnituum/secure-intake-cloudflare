@@ -138,6 +138,7 @@ Submit an encrypted intake request.
 | 201  | Created - new submission stored |
 | 200  | Duplicate - ID already exists |
 | 400  | Bad Request - validation failed |
+| 401  | Unauthorized - HMAC missing/invalid (when `INTAKE_HMAC_SECRET` set) |
 | 405  | Method Not Allowed - not POST |
 | 413  | Payload Too Large |
 | 415  | Unsupported Media Type - not JSON |
@@ -149,7 +150,7 @@ Submit an encrypted intake request.
 
 | Variable | Description |
 |----------|-------------|
-| `ALLOWED_ORIGINS` | Comma-separated list of allowed CORS origins. Use `*` for any (not recommended for production). |
+| `ALLOWED_ORIGINS` | Comma-separated list of allowed CORS origins. Exact match only (no wildcards in URLs). |
 | `INTAKE_IP_SALT` | Secret salt for hashing client IPs. Generate with `openssl rand -hex 32`. |
 
 ### Optional
@@ -173,6 +174,26 @@ Client must compute and send:
 ```
 X-Intake-HMAC: HMAC_SHA256(secret, id + "." + encrypted_json)
 ```
+
+### HMAC Contract (Critical for Client Implementation)
+
+1. **`encrypted` MUST be a string** when HMAC is enabled. Object payloads are rejected with `400 Bad Request`. This ensures deterministic byte-level matching between client and server.
+
+2. **HMAC input uses normalized (lowercase) ID:**
+   ```
+   HMAC_SHA256(secret, lowercase(id) + "." + encrypted)
+   ```
+   Clients must HMAC the **lowercased** ID to match server-side normalization. If you HMAC the original casing, verification will fail.
+
+### HMAC Error Responses
+
+| Condition | Status | Error |
+|-----------|--------|-------|
+| Missing `X-Intake-HMAC` header | 401 | `Missing X-Intake-HMAC header` |
+| Invalid HMAC signature | 401 | `Invalid HMAC` |
+| `encrypted` is object (not string) | 400 | `When HMAC is enabled, 'encrypted' must be a string` |
+
+### What HMAC Does
 
 This does NOT:
 - Decrypt anything
@@ -226,6 +247,37 @@ See [SECURITY.md](./SECURITY.md) for:
 - Detailed security model
 - Rate limiting recommendations
 - Cloudflare WAF configuration
+
+## Cloudflare Deployment Checklist
+
+When deploying to Cloudflare Pages:
+
+1. **Create D1 database and get the `database_id`**
+   ```bash
+   wrangler d1 create intake-db
+   ```
+
+2. **Update `wrangler.toml`** with the correct `database_id`
+
+3. **Set secrets at the Pages project scope:**
+   ```bash
+   wrangler pages secret put ALLOWED_ORIGINS --project-name secure-intake
+   wrangler pages secret put INTAKE_IP_SALT --project-name secure-intake
+   # Optional:
+   wrangler pages secret put INTAKE_HMAC_SECRET --project-name secure-intake
+   ```
+
+4. **Verify D1 binding** is attached in the deployed environment. Pages sometimes needs a redeploy after binding changes:
+   ```bash
+   wrangler pages deploy --project-name secure-intake
+   ```
+
+5. **Run smoke test against production:**
+   ```bash
+   node scripts/smoke-post.mjs https://your-project.pages.dev
+   # With HMAC:
+   node scripts/smoke-post.mjs https://your-project.pages.dev --hmac-secret=YOUR_SECRET
+   ```
 
 ## License
 
