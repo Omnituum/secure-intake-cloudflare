@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Cache-Control" content="no-store">
+  <meta name="referrer" content="no-referrer">
+  <!-- CSP: crypto is vendored same-origin (pure JS, no WASM, no third-party
+       origins). This page is served by the same backend as its /api/admin/*
+       endpoints, so connect-src 'self' suffices. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>Intake Admin</title>
+  <style>
+    :root {
+      --bg: #0d1117; --surface: #161b22; --border: #30363d;
+      --text: #e6edf3; --dim: #8b949e; --accent: #58a6ff;
+      --green: #3fb950; --red: #f85149; --yellow: #d29922;
+      --font: ui-monospace, 'SF Mono', 'Cascadia Code', monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: var(--font); background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .header { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 16px; }
+    .header h1 { font-size: 16px; font-weight: 600; }
+    .header .badge { font-size: 11px; background: var(--accent); color: var(--bg); padding: 2px 8px; border-radius: 10px; }
+
+    .container { max-width: 1200px; margin: 0 auto; padding: 24px; }
+
+    /* Key status bar */
+    .key-bar { display: flex; align-items: center; gap: 12px; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 24px; }
+    .key-bar .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
+    .key-bar .dot.loaded { background: var(--green); }
+    .key-bar label { cursor: pointer; color: var(--accent); font-size: 13px; }
+    .key-bar label:hover { text-decoration: underline; }
+    .key-bar input[type="file"] { display: none; }
+    .key-bar .info { color: var(--dim); font-size: 12px; margin-left: auto; }
+
+    /* Table */
+    table { width: 100%; border-collapse: collapse; }
+    th { text-align: left; padding: 8px 12px; color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; border-bottom: 1px solid var(--border); }
+    td { padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
+    tr:hover td { background: var(--surface); }
+    tr { cursor: pointer; }
+
+    .status { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 11px; font-weight: 600; }
+    .status-new { background: rgba(88,166,255,0.15); color: var(--accent); }
+    .status-processed { background: rgba(63,185,80,0.15); color: var(--green); }
+
+    .id-cell { font-family: var(--font); font-size: 12px; color: var(--dim); }
+
+    /* Controls */
+    .controls { display: flex; gap: 8px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+    .search { padding: 6px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; color: var(--text); font-family: var(--font); font-size: 13px; width: 300px; }
+    .search:focus { outline: none; border-color: var(--accent); }
+
+    button, .btn { padding: 6px 14px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-family: var(--font); font-size: 13px; cursor: pointer; }
+    button:hover, .btn:hover { border-color: var(--dim); }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); color: var(--bg); border-color: var(--accent); }
+    .btn-primary:hover { opacity: 0.9; }
+    .btn-green { background: var(--green); color: var(--bg); border-color: var(--green); }
+    .btn-red { background: transparent; color: var(--red); border-color: var(--red); }
+
+    .pagination { display: flex; gap: 8px; margin-top: 16px; justify-content: center; }
+
+    /* Detail view */
+    .detail { display: none; }
+    .detail.active { display: block; }
+    .list.hidden { display: none; }
+
+    .back { display: inline-flex; align-items: center; gap: 4px; margin-bottom: 16px; color: var(--dim); font-size: 13px; cursor: pointer; }
+    .back:hover { color: var(--text); }
+
+    .meta-grid { display: grid; grid-template-columns: 140px 1fr; gap: 4px 16px; padding: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 16px; }
+    .meta-grid dt { color: var(--dim); font-size: 12px; }
+    .meta-grid dd { font-size: 13px; word-break: break-all; }
+
+    .decrypt-panel { padding: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; margin-bottom: 16px; }
+    .decrypt-panel h3 { font-size: 14px; margin-bottom: 12px; }
+    .decrypt-output { width: 100%; min-height: 200px; max-height: 500px; overflow: auto; padding: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; font-family: var(--font); font-size: 12px; color: var(--text); white-space: pre-wrap; word-break: break-word; margin-top: 12px; }
+
+    .workflow { padding: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+    .workflow h3 { font-size: 14px; margin-bottom: 12px; }
+    .workflow .actions { display: flex; gap: 8px; margin-bottom: 12px; }
+    textarea { width: 100%; padding: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; color: var(--text); font-family: var(--font); font-size: 13px; resize: vertical; min-height: 60px; }
+    textarea:focus { outline: none; border-color: var(--accent); }
+
+    .toast { position: fixed; bottom: 24px; right: 24px; padding: 10px 20px; background: var(--green); color: var(--bg); border-radius: 6px; font-size: 13px; opacity: 0; transition: opacity 0.3s; pointer-events: none; z-index: 100; }
+    .toast.show { opacity: 1; }
+    .toast.error { background: var(--red); }
+
+    .loading { color: var(--dim); padding: 40px; text-align: center; }
+    .empty { color: var(--dim); padding: 40px; text-align: center; font-style: italic; }
+  </style>
+</head>
+<body>
+
+<div class="header">
+  <h1>Secure Intake Admin</h1>
+  <span class="badge">sealed boundary</span>
+</div>
+
+<div class="container">
+  <!-- Key file loader -->
+  <div class="key-bar">
+    <div class="dot" id="keyDot"></div>
+    <span id="keyLabel">No key loaded</span>
+    <label>Load key file<input type="file" id="keyFile" accept=".json"></label>
+    <button id="clearKey" style="display:none" class="btn-red">Clear key</button>
+    <span class="info">Key stays in memory only. Never uploaded.</span>
+  </div>
+
+  <!-- List view -->
+  <div class="list" id="listView">
+    <div class="controls">
+      <input class="search" id="search" type="text" placeholder="Filter by ID...">
+      <button id="refreshBtn">Refresh</button>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Received</th>
+          <th>ID</th>
+          <th>Status</th>
+          <th>Size</th>
+          <th>Ref</th>
+          <th>Processed</th>
+        </tr>
+      </thead>
+      <tbody id="listBody"></tbody>
+    </table>
+    <div class="pagination" id="pagination"></div>
+  </div>
+
+  <!-- Detail view -->
+  <div class="detail" id="detailView">
+    <div class="back" id="backBtn">&larr; Back to list</div>
+
+    <dl class="meta-grid" id="metaGrid"></dl>
+
+    <div class="decrypt-panel">
+      <h3>Decryption</h3>
+      <div style="display:flex;gap:8px;">
+        <button id="decryptBtn" disabled>Decrypt locally</button>
+        <button id="exportBtn" disabled>Export decrypted JSON</button>
+      </div>
+      <div class="decrypt-output" id="decryptOutput" style="display:none"></div>
+    </div>
+
+    <div class="workflow">
+      <h3>Workflow</h3>
+      <div class="actions">
+        <button id="markProcessedBtn" class="btn-green">Mark processed</button>
+        <button id="unprocessBtn" class="btn-red">Unprocess</button>
+      </div>
+      <textarea id="noteInput" placeholder="Add a note..."></textarea>
+      <div style="margin-top:8px;">
+        <button id="saveNoteBtn">Save note</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!-- tweetnacl (UMD) — vendored same-origin (tweetnacl@1.0.3), SRI pinned. -->
+<script src="./vendor/nacl-fast.min.js"
+        integrity="sha384-05+sicyRJQ56XpL4U9HJ8YbtSzFDvAg7apPKOGV6A0JsAJKFM68jp5oLnUjG5mEp"></script>
+
+<script src="./app.js"></script>
+</body>
+</html>

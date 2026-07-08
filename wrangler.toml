@@ -3,15 +3,40 @@
 
 name = "secure-intake"
 compatibility_date = "2024-01-01"
+pages_build_output_dir = "public"
 
 # D1 Database binding
 [[d1_databases]]
 binding = "DB"
 database_name = "intake-db"
-database_id = "" # Set after running: wrangler d1 create intake-db
+database_id = "b48f27d6-d4be-45db-bf6f-c3ca20a9fccd"
 
 # Environment variables (set via wrangler pages secret put)
 # ALLOWED_ORIGINS - comma-separated list of allowed origins
 # INTAKE_IP_SALT - secret salt for IP hashing
 # MAX_BODY_BYTES - optional, default 65536 (64KB)
 # ALLOWED_VERSIONS - optional, default "loggie.intake.v1"
+# ADMIN_EMAILS - comma-separated operator emails (allowlist over verified identity)
+# NOTIFY_WEBHOOK_URL - optional webhook for new submission notifications (metadata only)
+# REQUIRE_PQC - post-quantum enforcement. Defaults to ON (fail closed): only v2
+#               hybrid (ML-KEM-1024 + X25519) envelopes are accepted. Set to
+#               "false" ONLY for migration/dev to allow classical/legacy envelopes.
+# INTAKE_ID_SECRET - secret for deriving the stored/addressing id via HMAC of the
+#               client content hash. STRONGLY recommended in production: without
+#               it, stored ids equal the client's BLAKE3(plaintext), which lets
+#               anyone who guesses a submission's plaintext confirm it exists.
+#               Set via `wrangler pages secret put INTAKE_ID_SECRET`.
+# RATE_LIMIT_MAX - max submissions per window per (IP+origin) key (default 10)
+# RATE_LIMIT_WINDOW_SEC - rate-limit window length in seconds (default 60)
+# RATE_LIMIT_DISABLED - "true" to disable rate limiting entirely (dev only)
+# RATE_LIMIT_FAIL_OPEN - "true" to allow requests when the rate-limit store or
+#               client key is unavailable. Default is FAIL CLOSED (deny). Dev only.
+#               Requires migration 0003 (intake_rate_limits table).
+#
+# Cloudflare Access JWT verification for /api/admin/* — REQUIRED.
+# The admin API fails closed (500 server_misconfigured) until these are set,
+# because without them the identity header cannot be cryptographically verified.
+# ACCESS_AUD          - Access application Audience (AUD) tag (from the Access app)
+# ACCESS_TEAM_DOMAIN  - team domain, e.g. "myteam" or "myteam.cloudflareaccess.com"
+# ACCESS_JWKS_URL     - optional explicit JWKS URL (overrides ACCESS_TEAM_DOMAIN)
+
