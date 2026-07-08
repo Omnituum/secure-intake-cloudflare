@@ -138,10 +138,11 @@ Submit an encrypted intake request.
 | 201  | Created - new submission stored |
 | 200  | Duplicate - ID already exists |
 | 400  | Bad Request - validation failed |
-| 401  | Unauthorized - HMAC missing/invalid (when `INTAKE_HMAC_SECRET` set) |
 | 405  | Method Not Allowed - not POST |
 | 413  | Payload Too Large |
 | 415  | Unsupported Media Type - not JSON |
+| 422  | Post-quantum encryption required (when `REQUIRE_PQC` on) |
+| 429  | Too Many Requests - rate limited |
 | 500  | Server Error |
 
 ## Environment Variables
@@ -159,51 +160,19 @@ Submit an encrypted intake request.
 |----------|---------|-------------|
 | `MAX_BODY_BYTES` | `65536` (64KB) | Maximum request body size |
 | `ALLOWED_VERSIONS` | `loggie.intake.v1` | Comma-separated list of allowed wire protocol versions |
-| `INTAKE_HMAC_SECRET` | *(none)* | If set, requires `X-Intake-HMAC` header on all requests |
+| `REQUIRE_PQC` | `true` | Post-quantum enforcement (fail closed). Only v2 hybrid envelopes accepted unless set to `false` |
+| `INTAKE_ID_SECRET` | *(none)* | Secret for deriving non-invertible stored ids (HMAC of the content hash). Recommended in production |
+| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW_SEC` | `10` / `60` | Server-side rate limit per (IP+origin) |
 
-## HMAC Authentication (Recommended)
+## Abuse Prevention
 
-To prevent spam/abuse from arbitrary sources, enable HMAC verification:
+Spam/abuse is handled server-side by:
 
-```bash
-# Generate and set secret
-openssl rand -hex 32 | wrangler pages secret put INTAKE_HMAC_SECRET --project-name secure-intake
-```
+1. **Post-quantum enforcement** (`REQUIRE_PQC`, default on) — only valid v2 hybrid envelopes are accepted.
+2. **Rate limiting** (`RATE_LIMIT_MAX` per `RATE_LIMIT_WINDOW_SEC`, keyed by salted IP+origin, fail-closed) — see [SECURITY.md](./SECURITY.md#rate-limiting). Run migration `0003` first.
+3. **CORS** allow-list (`ALLOWED_ORIGINS`) and Cloudflare edge protections.
 
-Client must compute and send:
-```
-X-Intake-HMAC: HMAC_SHA256(secret, id + "." + encrypted_json)
-```
-
-### HMAC Contract (Critical for Client Implementation)
-
-1. **`encrypted` MUST be a string** when HMAC is enabled. Object payloads are rejected with `400 Bad Request`. This ensures deterministic byte-level matching between client and server.
-
-2. **HMAC input uses normalized (lowercase) ID:**
-   ```
-   HMAC_SHA256(secret, lowercase(id) + "." + encrypted)
-   ```
-   Clients must HMAC the **lowercased** ID to match server-side normalization. If you HMAC the original casing, verification will fail.
-
-### HMAC Error Responses
-
-| Condition | Status | Error |
-|-----------|--------|-------|
-| Missing `X-Intake-HMAC` header | 401 | `Missing X-Intake-HMAC header` |
-| Invalid HMAC signature | 401 | `Invalid HMAC` |
-| `encrypted` is object (not string) | 400 | `When HMAC is enabled, 'encrypted' must be a string` |
-
-### What HMAC Does
-
-This does NOT:
-- Decrypt anything
-- Require user accounts
-- Add complexity to the threat model
-
-It DOES:
-- Prevent random internet POSTs
-- Require shared secret between client and server
-- Block replay from different origins (if combined with CORS)
+> **Note:** an earlier browser-facing `INTAKE_HMAC_SECRET` / `X-Intake-HMAC` feature was **removed**. It was never used by the browser client (which cannot hold a shared secret without exposing it, so it provided no real authentication), and enabling it silently rejected all browser submissions. Its abuse-prevention role is now filled by the PQC gate and the rate limiter above.
 
 ## D1 Schema
 
@@ -263,20 +232,26 @@ When deploying to Cloudflare Pages:
    ```bash
    wrangler pages secret put ALLOWED_ORIGINS --project-name secure-intake
    wrangler pages secret put INTAKE_IP_SALT --project-name secure-intake
-   # Optional:
-   wrangler pages secret put INTAKE_HMAC_SECRET --project-name secure-intake
+   wrangler pages secret put INTAKE_ID_SECRET --project-name secure-intake   # recommended
+   # Admin API (Cloudflare Access JWT verification):
+   wrangler pages secret put ACCESS_AUD --project-name secure-intake
+   wrangler pages secret put ACCESS_TEAM_DOMAIN --project-name secure-intake
    ```
 
-4. **Verify D1 binding** is attached in the deployed environment. Pages sometimes needs a redeploy after binding changes:
+4. **Run migrations** (including the rate-limit table):
+   ```bash
+   npm run db:migrate:remote
+   npm run db:migrate:ratelimit:remote
+   ```
+
+5. **Verify D1 binding** is attached in the deployed environment. Pages sometimes needs a redeploy after binding changes:
    ```bash
    wrangler pages deploy --project-name secure-intake
    ```
 
-5. **Run smoke test against production:**
+6. **Run smoke test against production:**
    ```bash
    node scripts/smoke-post.mjs https://your-project.pages.dev
-   # With HMAC:
-   node scripts/smoke-post.mjs https://your-project.pages.dev --hmac-secret=YOUR_SECRET
    ```
 
 ## License

@@ -36,6 +36,42 @@ This server implements a **ciphertext-only storage boundary**:
 └─────────────────────────────────────────────────────────────┘
 ```
 
+## Admin Security
+
+### Authentication Layers
+
+1. **Cloudflare Access (SSO)**: All `/admin/*` and `/api/admin/*` routes are protected by Cloudflare Access. Users must authenticate via SSO before reaching any admin content.
+
+2. **Cryptographic Access JWT verification**: Admin API requests must carry a valid `Cf-Access-Jwt-Assertion` token. The server verifies its RS256 signature against the team's published JWKS and checks issuer, audience (the Access application AUD tag), and expiry — then derives the operator email from the **verified JWT claims**, not the spoofable `cf-access-authenticated-user-email` header. The verified email is checked against the `ADMIN_EMAILS` allowlist. This **fails closed**: if `ACCESS_AUD` and the team domain (`ACCESS_TEAM_DOMAIN` or `ACCESS_JWKS_URL`) are not configured, or the assertion is missing/invalid, the request is rejected. This means the admin API is not protected by the edge Access policy alone — it independently proves the request transited Access, so hitting a `*.pages.dev` origin outside the Access app does not bypass it.
+
+### Local-Only Decryption
+
+The admin UI decrypts submissions **entirely in the browser**:
+
+- The operator loads their identity key file from disk via the browser File API
+- The key is stored **only in JavaScript memory** (never localStorage, sessionStorage, or IndexedDB)
+- Decryption uses tweetnacl (X25519 + NaCl secretbox) and `@noble/post-quantum` `ml_kem1024` (ML-KEM-1024, FIPS 203) — the same ML-KEM the client encrypts with
+- Decrypted plaintext exists only in browser memory and is never sent to any server
+- The key is cleared when the page closes or via the "Clear key" button
+
+### Post-Quantum Enforcement
+
+The intake endpoint enforces post-quantum encryption **fail-closed**. With `REQUIRE_PQC` on (the default — it is on unless explicitly set to `false`/`0`/`no`/`off`), a submission is accepted only if it is a **v2 hybrid** envelope (`omnituum.hybrid.v2`, suite `x25519+mlkem1024`) **and** the client attests `pqcUsed: true`. The envelope's own declared suite/version is authoritative — a spoofed `pqcUsed: true` on a classical envelope is still rejected, and a v2 envelope without the attestation is also rejected (both signals required).
+
+Classical-only (`x25519`) and legacy OR-hybrid (`omnituum.hybrid.v1`) submissions are rejected with a generic `422 Post-quantum encryption required`; the server logs only a sanitized code and envelope metadata (`{event, code, envelopeVersion, suite, idPrefix}`) — never ciphertext or payload. Set `REQUIRE_PQC="false"` only for migration/dev when accepting legacy classical submissions is intentional. This closes the silent-downgrade path: a client (or attacker) that induces the classical fallback cannot have that submission persisted under a PQC deployment.
+
+### Notifications
+
+When `NOTIFY_WEBHOOK_URL` is configured, new submissions trigger a webhook with **metadata only** (`{id, v, received_at}`). Zero plaintext is included. Webhook failure never fails the intake.
+
+### Admin Response Headers
+
+All admin API responses include `Cache-Control: no-store`.
+
+### Audit Trail
+
+Admin actions (view, mark-processed, note updates) are logged to the `intake_events` table with actor email and timestamp.
+
 ## CORS Allowlist
 
 The server enforces a strict CORS allowlist:
@@ -51,9 +87,17 @@ ALLOWED_ORIGINS=https://your-app.com,https://www.your-app.com
 
 ## Rate Limiting
 
-This server does **not** implement rate limiting directly. Use Cloudflare's built-in protections:
+The server enforces **application-level rate limiting** on `/api/intake`, in addition to any edge protections. It is a fixed-window limiter backed by D1 (table `intake_rate_limits`, migration `0003`), keyed by a salted `SHA-256(IP + origin)` hash — no raw IP is stored. The counter is incremented atomically (`INSERT … ON CONFLICT … RETURNING count`), checked before the body is read so floods are cheap to reject, and stale windows are pruned opportunistically.
 
-### Recommended Cloudflare WAF Rules
+- **Config:** `RATE_LIMIT_MAX` (default 10), `RATE_LIMIT_WINDOW_SEC` (default 60), `RATE_LIMIT_DISABLED` (dev), `RATE_LIMIT_FAIL_OPEN` (dev).
+- **Fail closed:** if the client cannot be keyed (no IP) or the D1 store errors, the request is **denied** with a generic `429` unless `RATE_LIMIT_FAIL_OPEN="true"`.
+- **Logging:** rejections log only a sanitized `{event, code, bucketPrefix}` — never the raw IP, ciphertext, or payload.
+
+Run migration `0003` before enabling: `npm run db:migrate:ratelimit:remote`.
+
+This is a per-instance limiter (each D1 write is durable, so counts are shared across isolates via D1). It complements — does not replace — Cloudflare's edge protections below.
+
+### Recommended Cloudflare WAF Rules (defense-in-depth)
 
 1. **Rate Limiting Rule** (Cloudflare Dashboard → Security → WAF → Rate limiting rules)
    ```
@@ -72,7 +116,7 @@ This server does **not** implement rate limiting directly. Use Cloudflare's buil
 
 ### Client-Side Rate Limiting
 
-The companion client (`@omnituum/secure-intake-client`) implements client-side rate limiting as defense-in-depth. This is **not** a security boundary - always enforce server-side limits.
+The companion client (`@omnituum/secure-intake-client`) also implements client-side rate limiting for UX, but that is **not** a security boundary — the server-side limiter above is the enforced one.
 
 ## Input Validation
 
@@ -91,22 +135,15 @@ The server validates all inputs before storage:
 
 Invalid requests are rejected with 400 status before any database write.
 
-## HMAC Authentication
+## Abuse Prevention (formerly HMAC)
 
-When `INTAKE_HMAC_SECRET` is configured, the server requires:
+A previous `INTAKE_HMAC_SECRET` / `X-Intake-HMAC` request-authentication feature has been **removed**. A browser client cannot hold a shared HMAC secret without exposing it in shipped JavaScript, so it provided no real authentication; and because the client never actually sent the header, enabling the secret silently rejected every browser submission. Its intended abuse-prevention role is now served by:
 
-```
-X-Intake-HMAC: HMAC_SHA256(secret, id + "." + encrypted_json)
-```
+- **Post-quantum enforcement** (`REQUIRE_PQC`) — only valid v2 hybrid envelopes are accepted (see above).
+- **Server-side rate limiting** (see [Rate Limiting](#rate-limiting)).
+- **CORS** origin allow-list and Cloudflare edge protections.
 
-This provides:
-- **Spam prevention** - Random POSTs rejected
-- **Origin binding** - Only clients with the shared secret can submit
-- **No decryption** - Server still cannot read content
-
-HMAC verification uses constant-time comparison to prevent timing attacks.
-
-**Important:** HMAC does NOT replace encryption. It's an additional layer to prevent abuse.
+A genuine server-to-server integration that needs request authentication should use a real asymmetric signature (or mTLS / an Access service token), not a browser-embedded shared secret.
 
 ## IP Privacy
 
